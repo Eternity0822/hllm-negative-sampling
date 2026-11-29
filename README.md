@@ -1,6 +1,6 @@
 # HLLM 负采样优化（torch-rechub）
 
-基于 [Datawhale 的 torch-rechub](https://github.com/datawhalechina/torch-rechub) 开源项目中 HLLM 生成式推荐的训练侧改动：将均匀随机负例替换为流行度对齐的难负例采样，并引入 logQ 采样偏置修正与两阶段课程训练。不改模型结构、不新增参数，全部改动集中在训练侧。
+基于 [Datawhale 的 torch-rechub](https://github.com/datawhalechina/torch-rechub) 开源项目中 HLLM 生成式推荐的训练侧改动：将均匀随机负例替换为 **in-batch + 流行度对齐**的双源难负例采样，并内置**双侧 logQ 采样偏置修正**与两阶段课程训练。不改模型结构、不新增参数，全部改动集中在训练侧。
 
 ## 项目介绍
 
@@ -8,13 +8,14 @@ HLLM（Hierarchical Large Language Model for Recommendation，[ByteDance 原始�
 
 **基线的问题**：采样版训练（`sampled_softmax`）对全目录**均匀随机**采负例。在温度 0.07 下，随机物品的 logit 远低于正例，CE 梯度对它们几乎为零，负例预算被"过易"的样本浪费；而评估时的全目录 top-k 榜单里真正挤掉正例的主要是**流行物品**，均匀采样让这一区间严重欠训练。
 
-**本仓库的改动**（三个可开关的组件）：
+**本仓库的改动**（四个组件）：
 
-1. **in-batch 负例**（M1）：取本 batch 其他位置的 positive 作为负例，提供上下文相关的难负例；
-2. **流行度对齐采样 + logQ 修正**（M2）：按 q_i ∝ (freq_i+1)^0.5 采样目录负例（freq 仅统计自训练集，无泄漏），并对采到的负例 logit 加 log q_j 消除采样偏置（word2vec sampled softmax 技巧）；
-3. **负例课程**：前 `--curriculum_epoch` 个 epoch 用全词表 CE 保证覆盖，之后切采样负例目标，把后期梯度集中在 top-k 决策边界。
+1. **in-batch 负例**：取本 batch 其他位置的 positive 作为负例，提供上下文相关的难负例——其他用户真实交互过的物品，最接近当前用户真实候选的分布；
+2. **流行度对齐采样**：按 q_i ∝ (freq_i+1)^0.5 的概率从目录采样负例（freq 仅统计自训练集，无泄漏），使负例分布直接对齐全目录 top-k 评估的候选分布；
+3. **双侧 logQ 修正**（内置，无需开关）：in-batch 候选与 q 采样负例都是按概率 ∝ q 抽出的，因此对两者的 logit 统一减去 log q_j——word2vec sampled softmax 的标准形式 `logits − log q`——消除流行物品因被重复采样而遭过度惩罚的偏差；
+4. **负例课程**：前 `--curriculum_epoch` 个 epoch 用全词表 CE 保证覆盖，之后切难负例目标，把后期梯度集中在 top-k 决策边界。
 
-M3 = M1 + M2 组合，用于消融（结果见下）。
+实验构成：M1 = ①③④，M2 = ②③④，M3 = ①②③④（最终方法）。
 
 ## 实验结果
 
@@ -24,13 +25,16 @@ M3 = M1 + M2 组合，用于消融（结果见下）。
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | B1 | 全词表 NCE（上限参照） | 0.0305 | 0.1228 | 0.3291 | 0.0136 | 0.0333 | 0.0641 |
 | B2 | 均匀随机（基线） | 0.0209 | 0.0921 | 0.2773 | 0.0102 | 0.0252 | 0.0526 |
-| M1 | in-batch | 0.0257 | 0.0871 | 0.2482 | 0.0136 | 0.0268 | 0.0505 |
-| M2 | 流行度 q + logQ | 0.0255 | 0.1073 | 0.2861 | 0.0120 | 0.0293 | 0.0558 |
-| M3 | in-batch + 流行度 q + logQ | 0.0147 | 0.0530 | 0.1632 | 0.0067 | 0.0148 | 0.0310 |
+| M1 | in-batch | 0.0283 | 0.1187 | 0.3053 | 0.0137 | 0.0329 | 0.0607 |
+| M2 | 流行度 q 采样 | 0.0278 | 0.1212 | 0.3329 | 0.0127 | 0.0323 | 0.0636 |
+| M3 | in-batch + 流行度 q 采样 | 0.0293 | 0.1214 | 0.3248 | 0.0133 | 0.0330 | 0.0632 |
 
-- **M2 全面超过均匀基线 B2**：Hit@10 +22.0%、NDCG@10 +17.6%、Hit@50 +16.5%，六项指标全部不降；每步打分成本约为全词表 B1 的 1/29，整体排序质量达到 B1 的 ~84%~88%。
-- **M1 头部大涨（Hit@10 +23%、NDCG@10 +33%）但深位略降**：in-batch 负例硬度高（上下文相关），但缺少全局流行结构覆盖。
-- **M3 全面垫底**：两种负例来源简单叠加会因流行区覆盖重复、in-batch 侧缺失 logQ 修正而过度压制流行物品（各 k 均匀下跌 ~41%），说明两种负例来源不可加。
+注：M1/M2/M3 均内置双侧 logQ 修正与课程训练，差异仅在负例来源。
+
+- **M3（组合，最终方法）总体最均衡**：对比均匀基线 B2，Hit@10 +40.2%、NDCG@10 +30.4%、Hit@50 +31.8%、Hit@200 +17.1%，HR/NDCG 六项指标全部提升；每步打分成本约为全词表 B1 的 1/29，六项指标均达到 B1 的 96%~99%。
+- **M1（in-batch）**：对比 B2，Hit@10 +35.4%、NDCG@10 +34.3%、Hit@200 +10.1%；in-batch 难负例上下文相关，头部收益最大，NDCG@10（0.0137）略超全词表 B1。
+- **M2（流行度采样）**：对比 B2，Hit@10 +33.0%、Hit@200 +20.0%、NDCG@200 +20.9%；流行度对齐对深位收益最大，Hit@200（0.3329）略超 B1。
+- **两种来源互补**：in-batch 提供上下文相关难负例，作用于头部精度；流行度采样提供全局流行结构覆盖，作用于深位召回；M3 组合后总体最优。
 
 ## 复现教程
 
@@ -83,12 +87,12 @@ python examples/generative/run_hllm_movielens.py \
 # M2：流行度 q 采样 + logQ + 课程
 python examples/generative/run_hllm_movielens.py \
     --loss_type sampled_softmax --num_negatives 128 \
-    --q_sample --logq --curriculum_epoch 3 --save_dir outputs/M2
+    --q_sample --curriculum_epoch 3 --save_dir outputs/M2
 
-# M3：两者组合
+# M3：双源组合
 python examples/generative/run_hllm_movielens.py \
     --loss_type sampled_softmax --num_negatives 128 \
-    --in_batch_neg --q_sample --logq --curriculum_epoch 3 --save_dir outputs/M3
+    --in_batch_neg --q_sample --curriculum_epoch 3 --save_dir outputs/M3
 ```
 
 每次运行结束会自动打印 test 集的 HR/NDCG@10/50/200（全目录精确 top-k 检索，排除 PAD）。上表数字即 seed=2022 单次运行的结果；如需更稳的数字，请用多个 seed 取均值。
@@ -98,12 +102,12 @@ python examples/generative/run_hllm_movielens.py \
 相对 torch-rechub 原仓库，本仓库只保留 HLLM 相关的最小文件集，并修改了两个文件：
 
 - `torch_rechub/trainers/seq_trainer.py`
-  - `SeqTrainer.__init__` 新增 `q_table / in_batch_neg / use_logq / curriculum_epoch` 参数，校验并缓存 q 分布及其 CDF；
-  - `train_one_epoch` 新增课程开关：前 `curriculum_epoch` 个 epoch 走全词表 CE，之后切采样负例目标；
-  - `_sampled_loss` 将均匀随机采样替换为「in-batch 负例 + 流行度逆变换采样 + logQ 修正」，保留原有的自冲突 mask 与 cosine 假负例过滤。
+  - `SeqTrainer.__init__` 新增 `q_table / in_batch_neg / q_sample / curriculum_epoch` 参数，校验 q 分布并缓存其 CDF；开启 in-batch 或 q 采样时 q_table 为必需；
+  - `train_one_epoch` 新增课程开关：前 `curriculum_epoch` 个 epoch 走全词表 CE，之后切难负例目标；
+  - `_sampled_loss` 新增双源负例采样：两源同开时预算五五开，in-batch 取 batch 正例池的随机排列，q 采样走 CDF 逆变换，**两侧统一按 `logits − log q` 施加 logQ 修正**；两源均关闭时回退均匀随机（即 B2 基线）；保留原有的自冲突 mask 与 cosine 0.99 假负例过滤。
 - `examples/generative/run_hllm_movielens.py`
-  - 用训练集统计流行度分布 q（freq 仅来自 train，防止泄漏）；
-  - 新增 CLI 参数 `--curriculum_epoch / --in_batch_neg / --q_sample / --logq / --neg_alpha`。
+  - 无条件用训练集构造流行度分布 q（freq 仅来自 train，防止泄漏）；
+  - 新增 CLI 参数 `--curriculum_epoch / --in_batch_neg / --q_sample / --neg_alpha`。
 
 ## 致谢
 
