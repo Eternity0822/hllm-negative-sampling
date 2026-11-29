@@ -76,7 +76,7 @@ class SeqTrainer(object):
         eval_chunk_size=4096,
         q_table=None,
         in_batch_neg=False,
-        use_logq=False,
+        q_sample=False,
         curriculum_epoch=None,
     ):
         self.model = model  # for uniform weights save method in one gpu or multi gpu
@@ -135,7 +135,8 @@ class SeqTrainer(object):
         self.loss_type = loss_type
 
         # ---- 负采样变体，仅对 sampled_softmax 生效 ----
-        self.q_table = None # 统计热门程度
+        # q_table：流行度分布 q（由脚本无条件构造），仅在 in_batch_neg/q_sample 开启时使用
+        self.q_table = None
         self.q_cdf = None # q_table 的 cumsum
         if q_table is not None:
             q = torch.as_tensor(q_table, dtype=torch.float32)
@@ -144,10 +145,11 @@ class SeqTrainer(object):
             self.q_table = q.to(self.device)
             self.q_cdf = q.cumsum(0).to(self.device)
             self.q_cdf[-1] = 1.0
-        if use_logq and self.q_table is None:
-            raise ValueError("use_logq requires q_table")
         self.in_batch_neg = bool(in_batch_neg)
-        self.use_logq = bool(use_logq)
+        self.q_sample = bool(q_sample)
+        # in-batch 候选与 q 采样负例都是按流行度概率 ∝ q 抽出的，logQ 修正都需要 q
+        if (self.in_batch_neg or self.q_sample) and self.q_table is None:
+            raise ValueError("in_batch_neg/q_sample requires q_table")
         self.curriculum_epoch = curriculum_epoch
 
         self.n_epoch = n_epoch
@@ -379,15 +381,15 @@ class SeqTrainer(object):
         states = states[valid] # states 原本 [B, L, D]，按 [B, L] 的 bool 掩码索引前两维，得到 [N_valid, D]
         n_states = states.size(0)
 
-        # 负例预算分配：两种来源都开时各占一半
-        # k_ib: batch 内负采样的样本数 k_q: 流行度反变换采样的样本数 
+        # 负例预算分配：两种来源都开时各占一半；只开一种时全部来自该来源；都不开时均匀随机（B2 基线）
+        # k_ib: batch 内负采样的样本数 k_q: 流行度反变换采样的样本数
         k_ib = k_q = 0
-        if self.in_batch_neg and self.q_table is not None:
+        if self.in_batch_neg and self.q_sample:
             k_ib = self.num_negatives // 2
             k_q = self.num_negatives - k_ib
         elif self.in_batch_neg:
             k_ib = self.num_negatives
-        elif self.q_table is not None:
+        elif self.q_sample:
             k_q = self.num_negatives
         
         neg_list, logq_list = [], []
@@ -397,7 +399,7 @@ class SeqTrainer(object):
             perm = torch.randperm(n_states, device=self.device, generator=generator)
             cand = positive_ids[perm[:min(k_ib, n_states)]] # 从正例池里取出 min(k_ib, n_states) 个 id 作为 in-batch 负例（不重复）
             neg_list.append(cand)
-            logq_list.append(torch.zeros(cand.shape, dtype=torch.float32, device=self.device)) # 不使用 logq
+            logq_list.append(torch.log(self.q_table[cand].clamp_min(1e-12))) # 使用 logq 流行度纠偏
         if k_q > 0:
             # M2/M3：按流行度 q 反变换采样 + logQ 修正
             u = torch.rand(k_q, device=self.device, generator=generator) # 取 k_q 个 0~1 的数
@@ -424,8 +426,7 @@ class SeqTrainer(object):
                 # [N_valid, num_negatives] 每个正样本与负样本的相似度，太高的要过滤掉
                 similarity = self.model.get_item_embeddings(positive_ids) @ self.model.get_item_embeddings(negatives).t()
             negative_scores = negative_scores.masked_fill(similarity > self.negative_similarity_threshold, torch.finfo(negative_scores.dtype).min)
-        if self.use_logq:
-            negative_scores = negative_scores + logq.unsqueeze(0) # logq 修正
+        negative_scores = negative_scores - logq.unsqueeze(0) # logQ 修正（均匀回退分支 logq=0，等价于不修正）
         # cat 后形状为 [N_valid, 1 + num_negatives] 每行对应一个样本的 1 正（第 0 列） + 128 负（第 1~128 列）的分类问题
         # cross_entropy 第二个参数放正样本在 logits 类别维里的下标，所以通常把正样本放第 0 列，label 全 0，最简单
         return F.cross_entropy(torch.cat([positive_scores, negative_scores], dim=1).float(), torch.zeros(states.size(0), dtype=torch.long, device=self.device))

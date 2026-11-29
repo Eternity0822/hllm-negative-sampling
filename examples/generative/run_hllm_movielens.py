@@ -173,7 +173,7 @@ def load_item_embeddings(data_dir, model_type='tinyllama'):
 
 
 def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_decay, device, save_dir, seed, max_seq_len, loss_type='nce', d_model=None, num_negatives=128, accumulation_steps=1, amp=False, learn_temperature=False,
-         curriculum_epoch=None, in_batch_neg=False, q_sample=False, use_logq=False, neg_alpha=0.5):
+         curriculum_epoch=None, in_batch_neg=False, q_sample=False, neg_alpha=0.5):
     """Main training and evaluation entry point."""
     torch.manual_seed(seed)
 
@@ -243,19 +243,18 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
     print(f"Val size: {len(val_dataloader.dataset)}")
     print(f"Test size: {len(test_dataloader.dataset)}")
 
-    # 流行度采样分布：q_i ∝ (freq_i + 1)^alpha，只用 train 集，防止泄漏
-    q_table = None
-    if q_sample:
-        freq = np.zeros(vocab_size, dtype=np.float64)
-        for arr in (train_data['seq_tokens'], train_data['targets']): # 遍历每个用户的交互序列
-            # freq[i] 表示 item i 在训练集中被交互的次数，为 train 集上的全局统计量
-            freq += np.bincount(np.asarray(arr).ravel(), minlength=vocab_size)
-        # 排除 PAD
-        freq[0] = 0.0
-        q = np.power(freq + 1.0, neg_alpha) # 加一平滑，如果某个物品频次为 0，直接 0 ** 0.5 = 0 会让它的采样概率为 0，永远抽不到
-        q[0] = 0.0
-        q = q / q.sum() # 归一化为概率分布
-        q_table = torch.tensor(q, dtype=torch.float32)
+    # 流行度分布：q_i ∝ (freq_i + 1)^alpha，只用 train 集，防止泄漏
+    # 无条件构造，仅在 --in_batch_neg / --q_sample 开启时使用（in-batch / q 采样负例的 logQ 修正）
+    freq = np.zeros(vocab_size, dtype=np.float64)
+    for arr in (train_data['seq_tokens'], train_data['targets']): # 遍历每个用户的交互序列
+        # freq[i] 表示 item i 在训练集中被交互的次数，为 train 集上的全局统计量
+        freq += np.bincount(np.asarray(arr).ravel(), minlength=vocab_size)
+    # 排除 PAD
+    freq[0] = 0.0
+    q = np.power(freq + 1.0, neg_alpha) # 加一平滑，如果某个物品频次为 0，直接 0 ** 0.5 = 0 会让它的采样概率为 0，永远抽不到
+    q[0] = 0.0
+    q = q / q.sum() # 归一化为概率分布
+    q_table = torch.tensor(q, dtype=torch.float32)
 
     # Create model
     print("\nCreating model...")
@@ -303,7 +302,7 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
         amp=amp,
         q_table=q_table,
         in_batch_neg=in_batch_neg,
-        use_logq=use_logq,
+        q_sample=q_sample,
         curriculum_epoch=curriculum_epoch,
     )
     print(f"✅ 使用 {loss_type.upper()} Loss 函数")
@@ -385,9 +384,8 @@ Examples:
     parser.add_argument('--amp', action='store_true')
     parser.add_argument('--learn_temperature', action='store_true')
     parser.add_argument('--curriculum_epoch', type=int, default=None, help='前 N 个 epoch 全词表 CE，之后切采样负例（负例课程）')
-    parser.add_argument('--in_batch_neg', action='store_true', help='in-batch 负例（M1/M3）')
-    parser.add_argument('--q_sample', action='store_true', help='按流行度 q 采样目录负例（M2/M3）')
-    parser.add_argument('--logq', action='store_true', help='对 q 采样负例做 logQ 修正（M2/M3）')
+    parser.add_argument('--in_batch_neg', action='store_true', help='负例全部来自 in-batch 采样 + logQ 修正（M1/M3）')
+    parser.add_argument('--q_sample', action='store_true', help='负例全部来自流行度 q 采样 + logQ 修正（M2/M3）')
     parser.add_argument('--neg_alpha', type=float, default=0.5, help='q_i ∝ (freq+1)^alpha 的指数')
 
     args = parser.parse_args()
@@ -415,6 +413,5 @@ Examples:
         args.curriculum_epoch,
         args.in_batch_neg,
         args.q_sample,
-        args.logq,
         args.neg_alpha
     )

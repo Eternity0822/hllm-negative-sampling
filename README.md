@@ -75,7 +75,7 @@ python examples/generative/run_hllm_movielens.py \
 python examples/generative/run_hllm_movielens.py \
     --loss_type sampled_softmax --num_negatives 128 --save_dir outputs/B2
 
-# M1：in-batch 负例 + 课程
+# M1：in-batch 负例 + logQ + 课程
 python examples/generative/run_hllm_movielens.py \
     --loss_type sampled_softmax --num_negatives 128 \
     --in_batch_neg --curriculum_epoch 3 --save_dir outputs/M1
