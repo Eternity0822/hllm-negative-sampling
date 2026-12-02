@@ -319,14 +319,13 @@ def generate_item_embeddings(model_type, movie_text_map, output_dir, device, voc
             #   'attention_mask': tensor([[1, 1, 1, ..., 1]])             # (1, L)
             # }
 
-            # 模型前向，取最后一层 hidden state 取最后一个 token 的 hidden 向量作为该 item 的 embedding
+            # 模型前向，取最后一层 hidden state 
             outputs = model(**inputs, output_hidden_states=True)
             # 因果 LM 内部：inputs (1, L) 先过 embedding 层变成 (1, L, d_model) 的浮点向量
-            # 再过 N 层 Transformer decoder block 形状不改变，hidden_states 中保存每一层的结果
+            # 再过 N 层 Transformer decoder block 形状不改变，hidden_states 中保存每一层 transformer 的结果
             hidden_states = outputs.hidden_states[-1] # 取最后一层的结果，形状还是 (1, L, d_model)
 
-            # Use last token's hidden state as item embedding
-            # This matches official implementation where item_emb_token_n=1
+            # 取最后一个 token 的 hidden 向量作为该 item 的 embedding（官方 HLLM 做法）
             item_emb = hidden_states[0, -1, :].cpu().numpy() # (d_model,)
 
             embeddings_array[token_id] = item_emb

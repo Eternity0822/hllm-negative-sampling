@@ -246,11 +246,11 @@ class HLLMModel(nn.Module):
     def _init_weights(self):
         """Initialize model parameters."""
         for name, param in self.named_parameters():
-            if name.startswith('user_model.'):
-                continue  # Keep supplied pretrained weights (including LoRA).
-            if 'weight' in name and len(param.shape) > 1:
+            if name.startswith('user_model.'): # 保留外部传入的预训练 User LLM 权重（包括 LoRA）
+                continue
+            if 'weight' in name and len(param.shape) > 1: # 二维权重 (Linear Embedding等)：Xavier 均匀初始化；LayerNorm 等一阶权重不管
                 nn.init.xavier_uniform_(param)
-            elif 'bias' in name:
+            elif 'bias' in name: # 偏置 bias 置零
                 nn.init.constant_(param, 0)
 
     def _time_diff_to_bucket(self, time_diffs):
@@ -297,12 +297,12 @@ class HLLMModel(nn.Module):
             outputs = self.user_model(inputs_embeds=item_emb, attention_mask=padding_mask.long(), use_cache=False, return_dict=True)
             return outputs.last_hidden_state.masked_fill(~padding_mask.unsqueeze(-1), 0)
 
-        # Add positional embedding
+        # 加入位置 embedding
         positions = torch.arange(seq_len, dtype=torch.long, device=seq_tokens.device)
         pos_emb = self.position_embedding(positions)  # (L, D)
         embeddings = item_emb + pos_emb.unsqueeze(0)  # (B, L, D)
 
-        # Add time embedding if provided
+        # 间隔时间分桶后通过 embedding 
         if self.use_time_embedding:
             if time_diffs is None:
                 time_diffs = torch.zeros(batch_size, seq_len, dtype=torch.long, device=seq_tokens.device)
@@ -314,7 +314,7 @@ class HLLMModel(nn.Module):
         embeddings = self.dropout(embeddings)
         embeddings = embeddings * padding_mask.unsqueeze(-1).to(embeddings.dtype)
 
-        # Get relative position bias
+        # 相对位置偏差
         rel_pos_bias = None
         if self.use_rel_pos_bias:
             rel_pos_bias = self.rel_pos_bias(seq_len)

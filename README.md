@@ -19,21 +19,21 @@ HLLM（Hierarchical Large Language Model for Recommendation，[ByteDance 原始�
 
 ## 实验结果
 
-数据集：MovieLens-1M（leave-last-out 切分）；`--num_negatives 128`、`--curriculum_epoch 3`、seed=2022。算力：Kaggle 免费加速器 **Tesla T4**（共 14.56GB 可用显存）。
+数据集：MovieLens-1M（leave-last-out 切分）；`--num_negatives 128`、seed=2022。算力：Kaggle 免费加速器 **Tesla T4**（共 14.56GB 可用显存）。B2~M3 均使用 `--curriculum_epoch 3`，在相同课程下隔离负例来源策略的影响；B1 为全词表上限参照。
 
 | 实验 | 负例策略 | Hit@10 | Hit@50 | Hit@200 | NDCG@10 | NDCG@50 | NDCG@200 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | B1 | 全词表 NCE（上限参照） | 0.0305 | 0.1228 | 0.3291 | 0.0136 | 0.0333 | 0.0641 |
-| B2 | 均匀随机（基线） | 0.0209 | 0.0921 | 0.2773 | 0.0102 | 0.0252 | 0.0526 |
-| M1 | in-batch | 0.0283 | 0.1187 | 0.3053 | 0.0137 | 0.0329 | 0.0607 |
-| M2 | 流行度 q 采样 | 0.0278 | 0.1212 | 0.3329 | 0.0127 | 0.0323 | 0.0636 |
-| M3 | in-batch + 流行度 q 采样 | 0.0293 | 0.1214 | 0.3248 | 0.0133 | 0.0330 | 0.0632 |
+| B2 | 课程 + 均匀随机（对照基线） | 0.0232 | 0.1015 | 0.2939 | 0.0114 | 0.0281 | 0.0565 |
+| M1 | 课程 + in-batch | 0.0283 | 0.1187 | 0.3053 | 0.0137 | 0.0329 | 0.0607 |
+| M2 | 课程 + 流行度 q 采样 | 0.0278 | 0.1212 | 0.3329 | 0.0127 | 0.0323 | 0.0636 |
+| M3 | 课程 + in-batch + 流行度 q 采样 | 0.0293 | 0.1214 | 0.3248 | 0.0133 | 0.0330 | 0.0632 |
 
-注：M1/M2/M3 均内置双侧 logQ 修正与课程训练，差异仅在负例来源。
+注：B2~M3 均使用 `--curriculum_epoch 3` 课程训练，因此 B2 与 M1/M2/M3 的对比隔离了「负例来源 + logQ 修正」这一变量的净收益；B2 为均匀随机负例、无 in-batch、无 logQ 修正。
 
-- **M3（组合，最终方法）总体最均衡**：对比均匀基线 B2，Hit@10 +40.2%、NDCG@10 +30.4%、Hit@50 +31.8%、Hit@200 +17.1%，HR/NDCG 六项指标全部提升；每步打分成本约为全词表 B1 的 1/29，六项指标均达到 B1 的 96%~99%。
-- **M1（in-batch）**：对比 B2，Hit@10 +35.4%、NDCG@10 +34.3%、Hit@200 +10.1%；in-batch 难负例上下文相关，头部收益最大，NDCG@10（0.0137）略超全词表 B1。
-- **M2（流行度采样）**：对比 B2，Hit@10 +33.0%、Hit@200 +20.0%、NDCG@200 +20.9%；流行度对齐对深位收益最大，Hit@200（0.3329）略超 B1。
+- **M3（组合，最终方法）总体最均衡**：在同课程对照基线 B2 上，Hit@10 +26.3%、NDCG@10 +16.7%、Hit@50 +19.6%、Hit@200 +10.5%，HR/NDCG 六项指标全部提升；每步打分成本约为全词表 B1 的 1/29，六项指标均达到 B1 的 96%~99%。
+- **M1（in-batch）**：对比 B2，Hit@10 +22.0%、NDCG@10 +20.2%、Hit@200 +3.9%；in-batch 难负例上下文相关，头部收益最大，NDCG@10（0.0137）略超全词表 B1。
+- **M2（流行度采样）**：对比 B2，Hit@10 +19.8%、Hit@200 +13.3%、NDCG@200 +12.6%；流行度对齐对深位收益最大，Hit@200（0.3329）略超 B1。
 - **两种来源互补**：in-batch 提供上下文相关难负例，作用于头部精度；流行度采样提供全局流行结构覆盖，作用于深位召回；M3 组合后总体最优。
 
 ## 复现教程
@@ -66,7 +66,7 @@ python examples/generative/data/ml-1m/preprocess_hllm_data.py --model_type tinyl
 
 ### 3. 训练与评估（五个实验）
 
-以下公共配置均为脚本默认值，显式列出以便核对：`--model_type tinyllama --epoch 10 --batch_size 64 --learning_rate 1e-3 --max_seq_len 200 --device cuda --seed 2022 --num_negatives 128`。
+以下公共配置均为脚本默认值，显式列出以便核对：`--model_type tinyllama --epoch 10 --batch_size 64 --learning_rate 1e-3 --max_seq_len 200 --device cuda --seed 2022 --num_negatives 128`。`--curriculum_epoch 3` 为 B2~M3 公共设置；B1 全程全词表，无需课程。
 
 注意每个实验使用不同的 `--save_dir`，避免覆盖同一个 `model.pth`。
 
@@ -75,9 +75,10 @@ python examples/generative/data/ml-1m/preprocess_hllm_data.py --model_type tinyl
 python examples/generative/run_hllm_movielens.py \
     --loss_type nce --save_dir outputs/B1
 
-# B2：均匀随机负例（基线）
+# B2：均匀随机负例 + 课程（对照基线）
 python examples/generative/run_hllm_movielens.py \
-    --loss_type sampled_softmax --num_negatives 128 --save_dir outputs/B2
+    --loss_type sampled_softmax --num_negatives 128 \
+    --curriculum_epoch 3 --save_dir outputs/B2
 
 # M1：in-batch 负例 + logQ + 课程
 python examples/generative/run_hllm_movielens.py \
