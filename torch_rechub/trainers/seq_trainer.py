@@ -420,6 +420,7 @@ class SeqTrainer(object):
         # 这里 paired = False 因为每个 query 要和所有 128 个负样本打分
         negative_scores = self.model.score_items(states, negatives) # [N_valid, num_negatives]
         # positive_ids[:, None] 和 negatives[None, :] 将二者广播成相同形状，相同的地方置为极小值
+        # self-collision mask
         negative_scores = negative_scores.masked_fill(positive_ids[:, None].eq(negatives[None, :]), torch.finfo(negative_scores.dtype).min)
         if self.negative_similarity_threshold is not None: # 0.99
             with torch.no_grad():
@@ -615,23 +616,3 @@ class SeqTrainer(object):
             # Export is an inspection step, not a permanent device/mode switch.
             model.to(original_device)
             model.train(original_training)
-
-    def visualization(self, seq_length=50, vocab_size=None, batch_size=2, depth=3, show_shapes=True, expand_nested=True, save_path=None, graph_name="model", device=None, dpi=300, **kwargs):
-        """Draw the sequence model with generated token and time inputs.
-
-        vocab_size defaults to model.vocab_size or model.item_num.
-        Other options are shared with utils.visualization.visualize_model.
-        Example: trainer.visualization(seq_length=20, save_path="model.png").
-        """
-        from ..utils.visualization import visualize_model
-
-        model = self.model.module if isinstance(self.model, torch.nn.DataParallel) else self.model
-        if vocab_size is None:
-            vocab_size = getattr(model, 'vocab_size', getattr(model, 'item_num', None))
-        if vocab_size is None or vocab_size < 2:
-            raise ValueError("Provide vocab_size >= 2, or define model.vocab_size/model.item_num.")
-
-        # Token 0 is padding; use real item IDs so the graph follows a valid sequence.
-        tokens = torch.randint(1, vocab_size, (batch_size, seq_length))
-        time_diffs = torch.zeros(batch_size, seq_length)
-        return visualize_model(model, input_data=(tokens, time_diffs), depth=depth, show_shapes=show_shapes, expand_nested=expand_nested, save_path=save_path, graph_name=graph_name, device=device, dpi=dpi, **kwargs)

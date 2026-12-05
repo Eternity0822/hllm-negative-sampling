@@ -58,6 +58,7 @@ class HLLMTransformerBlock(nn.Module):
         batch_size, seq_len, _ = x.shape
 
         # Self-attention with residual
+        # 采用 pre-norm
         residual = x
         x = self.norm1(x)
 
