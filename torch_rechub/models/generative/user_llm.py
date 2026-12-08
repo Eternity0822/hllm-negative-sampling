@@ -1,6 +1,35 @@
 
 """Pretrained causal LLM backbone (User LLM) for HLLM, with optional LoRA."""
 
+
+def _disable_incompatible_torchao():
+    """兼容 Kaggle 镜像预装旧 torchao 与新版 peft 的冲突（可无操作）。
+
+    Kaggle 镜像预装 torchao 0.10.x，而新版 peft 在 LoRA 注入时检测到已安装
+    且 <0.16 的 torchao 会直接 raise ImportError:
+    "Found an incompatible version of torchao ... only versions above 0.16.0
+    are supported"。本项目不使用 torchao 量化：把 sys.modules["torchao"] 注册
+    为 None 后，importlib.util.find_spec("torchao") 返回 None，peft 的可用性
+    检测提前返回 False，等价于该包不存在。torchao 未安装或版本够新时无操作。
+    """
+    import importlib.metadata
+    import sys
+
+    try:
+        torchao_version = importlib.metadata.version("torchao")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    try:
+        from packaging.version import Version
+
+        incompatible = Version(torchao_version) < Version("0.16")
+    except Exception:  # 版本无法解析时保守屏蔽（本项目不依赖 torchao）
+        incompatible = True
+    if incompatible and "torchao" not in sys.modules:
+        sys.modules["torchao"] = None
+        print(f"检测到 torchao=={torchao_version}（peft 需要 >=0.16），本项目不使用 torchao，已自动屏蔽以避免 peft 报错")
+
+
 def build_user_llm(model_name_or_path, use_lora=True, lora_r=16, lora_alpha=32,
                    lora_dropout=0.05, gradient_checkpointing=True, target_modules=None):
     """加载预训练因果 LLM 作为 HLLM 的 User LLM，默认冻结主干 + LoRA。
@@ -26,6 +55,7 @@ def build_user_llm(model_name_or_path, use_lora=True, lora_r=16, lora_alpha=32,
     if not use_lora:
         return base_model
 
+    _disable_incompatible_torchao()  # Kaggle 预装旧 torchao 会让新版 peft 直接 ImportError
     from peft import LoraConfig, get_peft_model
     lora_config = LoraConfig(
         r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
