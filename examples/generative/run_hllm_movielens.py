@@ -173,7 +173,7 @@ def load_item_embeddings(data_dir, model_type='tinyllama'):
 
 
 def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_decay, device, save_dir, seed, max_seq_len, loss_type='nce', d_model=None, num_negatives=128, accumulation_steps=1, amp=False, learn_temperature=False,
-         curriculum_epoch=None, in_batch_neg=False, q_sample=False, neg_alpha=0.5):
+         curriculum_epoch=None, in_batch_neg=False, q_sample=False, neg_alpha=0.5, backbone='transformer', load_trainable=None, use_lora=False, lora_r=16, lora_alpha=32):
     """Main training and evaluation entry point."""
     torch.manual_seed(seed)
 
@@ -258,10 +258,15 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
 
     # Create model
     print("\nCreating model...")
-    # Item 侧：用离线 LLM 生成的 item_embeddings 作为 item 表示（冻结，不训练）；
-    # User 侧：n_layers=2 层随机初始化的 Transformer，可训练；
-    #         project_items=True：把 item embedding 投影到 user encoder 维度；
-    #         learn_temperature：是否学习 NCE 温度。
+    user_model = None
+    force_projection = False
+    if backbone == 'llm':
+        from torch_rechub.models.generative.user_llm import build_user_llm
+        llm_name = llm_name or 'TinyLlama/TinyLlama-1.1B-Chat-v1.0'  # 必须与 preprocess_hllm_data.py 一致
+        user_model = build_user_llm(llm_name, use_lora=use_lora, lora_r=lora_r, lora_alpha=lora_alpha)
+        d_model = user_model.config.hidden_size  # 2048，与缓存 embedding 维度一致
+        force_projection = True
+
     model = HLLMModel(
         item_embeddings=item_embeddings,
         vocab_size=vocab_size,
@@ -272,7 +277,13 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
         dropout=0.1,
         project_items=True,
         learn_temperature=learn_temperature,
+        user_model=user_model,
+        force_projection=force_projection,
     )
+
+    if load_trainable:
+        print(f"加载可训练权重: {load_trainable}")
+        model.load_trainable_state_dict(load_trainable)    
     print(f"Number of parameters: {sum(p.numel() for p in model.parameters()):,}")
 
     # Create trainer
@@ -304,6 +315,7 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
         in_batch_neg=in_batch_neg,
         q_sample=q_sample,
         curriculum_epoch=curriculum_epoch,
+        save_mode='trainable' if backbone == 'llm' else 'full',
     )
     print(f"✅ 使用 {loss_type.upper()} Loss 函数")
 
@@ -387,7 +399,16 @@ Examples:
     parser.add_argument('--in_batch_neg', action='store_true', help='负例全部来自 in-batch 采样 + logQ 修正（M1/M3）')
     parser.add_argument('--q_sample', action='store_true', help='负例全部来自流行度 q 采样 + logQ 修正（M2/M3）')
     parser.add_argument('--neg_alpha', type=float, default=0.5, help='q_i ∝ (freq+1)^alpha 的指数')
-
+    
+    parser.add_argument('--backbone', default='transformer', choices=['transformer', 'llm'],
+                    help='llm=冻结 TinyLlama 作 User LLM（三阶段管线）；transformer=原随机初始化小编码器')
+    parser.add_argument('--llm_name', default=None,
+                        help='User LLM HF id，默认与 item embedding 生成模型一致 (TinyLlama/TinyLlama-1.1B-Chat-v1.0)')
+    parser.add_argument('--use_lora', action='store_true', help='--backbone llm 时冻结主干只训 LoRA')
+    parser.add_argument('--lora_r', type=int, default=16)
+    parser.add_argument('--lora_alpha', type=int, default=32)
+    parser.add_argument('--load_trainable', default=None, help='加载 model_trainable.pt（预训练→SFT、SFT→GRPO 的续训入口）')
+    
     args = parser.parse_args()
 
     # Use default path if not provided
@@ -413,5 +434,10 @@ Examples:
         args.curriculum_epoch,
         args.in_batch_neg,
         args.q_sample,
-        args.neg_alpha
+        args.neg_alpha,
+        args.backbone, 
+        args.load_trainable,
+        args.use_lora,
+        args.lora_r, 
+        args.lora_alpha
     )
