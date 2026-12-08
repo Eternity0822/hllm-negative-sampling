@@ -48,6 +48,11 @@ cd hllm-negative-sampling
 pip install -r requirements.txt
 ```
 
+> **Kaggle 用户注意**：Kaggle 镜像预装的旧版 torchao（0.10.x）会让新版 peft 在注入 LoRA 时直接
+> `ImportError: Found an incompatible version of torchao`。代码已自动屏蔽旧 torchao 兜底；若想彻底
+> 干净，可在安装依赖前执行 `pip uninstall -y torchao`。同时请确保 `transformers`/`peft` 为较新版本
+> （`pip install -U transformers peft`）。
+
 ### 1. 序列数据预处理（自动下载 MovieLens-1M）
 
 ```bash

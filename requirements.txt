@@ -3,6 +3,6 @@ numpy
 pandas
 tqdm
 scikit-learn
-transformers
+transformers>=4.40
+peft>=0.10
 accelerate
-peft
