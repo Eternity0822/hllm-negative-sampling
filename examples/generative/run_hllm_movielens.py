@@ -173,7 +173,7 @@ def load_item_embeddings(data_dir, model_type='tinyllama'):
 
 
 def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_decay, device, save_dir, seed, max_seq_len, loss_type='nce', d_model=None, num_negatives=128, accumulation_steps=1, amp=False, learn_temperature=False,
-         curriculum_epoch=None, in_batch_neg=False, q_sample=False, neg_alpha=0.5, backbone='transformer', load_trainable=None, use_lora=False, lora_r=16, lora_alpha=32):
+         curriculum_epoch=None, in_batch_neg=False, q_sample=False, neg_alpha=0.5, backbone='transformer', load_trainable=None, use_lora=False, lora_r=16, lora_alpha=32, llm_name=None):
     """Main training and evaluation entry point."""
     torch.manual_seed(seed)
 
@@ -262,7 +262,11 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
     force_projection = False
     if backbone == 'llm':
         from torch_rechub.models.generative.user_llm import build_user_llm
+        if llm_name is None and model_type != 'tinyllama':
+            raise ValueError("User LLM 必须与生成 item embedding 的模型一致：非 tinyllama 请用 --llm_name 显式指定")
         llm_name = llm_name or 'TinyLlama/TinyLlama-1.1B-Chat-v1.0'  # 必须与 preprocess_hllm_data.py 一致
+        if not use_lora:
+            print("⚠️ 警告: --backbone llm 且未加 --use_lora = 全参微调 1.1B，Adam 状态约需 20GB+ 显存，T4 必 OOM")
         user_model = build_user_llm(llm_name, use_lora=use_lora, lora_r=lora_r, lora_alpha=lora_alpha)
         d_model = user_model.config.hidden_size  # 2048，与缓存 embedding 维度一致
         force_projection = True
@@ -438,6 +442,7 @@ Examples:
         args.backbone, 
         args.load_trainable,
         args.use_lora,
-        args.lora_r, 
-        args.lora_alpha
+        args.lora_r,
+        args.lora_alpha,
+        args.llm_name
     )
