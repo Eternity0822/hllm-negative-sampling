@@ -78,6 +78,7 @@ class SeqTrainer(object):
         in_batch_neg=False,
         q_sample=False,
         curriculum_epoch=None,
+        save_mode='full',
     ):
         self.model = model  # for uniform weights save method in one gpu or multi gpu
         if gpus is None:
@@ -157,6 +158,18 @@ class SeqTrainer(object):
         self.model_path = model_path
         self.model_logger = model_logger
 
+        if save_mode not in ('full', 'trainable'):
+            raise ValueError("save_mode must be 'full' or 'trainable'")
+        self.save_mode = save_mode
+
+    def _collect_weights(self):
+        """按 save_mode 收集落盘子集：trainable 模式只留 requires_grad 的参数。"""
+        state = self.model.state_dict()
+        if self.save_mode == 'full':
+            return state
+        trainable = {name for name, p in self.model.named_parameters() if p.requires_grad}
+        return {name: t for name, t in state.items() if name in trainable}
+
     def fit(self, train_dataloader, val_dataloader=None):
         """训练模型.
 
@@ -169,7 +182,8 @@ class SeqTrainer(object):
         """
         history = {'train_loss': [], 'val_loss': [], 'val_accuracy': []}
         os.makedirs(self.model_path, exist_ok=True)
-        model_file = os.path.join(self.model_path, "model.pth")
+        # 文件名分开，防止新旧 checkpoint 混用
+        model_file = os.path.join(self.model_path, "model.pth" if self.save_mode == 'full' else "model_trainable.pt")
 
         for logger in self._iter_loggers():
             logger.log_hyperparams({'n_epoch': self.n_epoch, 'learning_rate': self.optimizer.param_groups[0]['lr'], 'loss_type': self.loss_type})
@@ -197,7 +211,7 @@ class SeqTrainer(object):
                 improved = val_accuracy > self.early_stopper.best_auc
                 # EarlyStopper owns the only best snapshot. Keep it on CPU so
                 # a frozen HLLM item table does not occupy GPU memory twice.
-                weights = self.model.state_dict()
+                weights = self._collect_weights()
                 if improved:
                     weights = {name: value.cpu() for name, value in weights.items()}
                 stop_training = self.early_stopper.stop_training(val_accuracy, weights)
@@ -217,8 +231,8 @@ class SeqTrainer(object):
                 self.scheduler.step()
 
         if val_dataloader is not None and self.early_stopper.best_weights is not None:
-            self.model.load_state_dict(self.early_stopper.best_weights)
-        torch.save(self.model.state_dict(), model_file)
+            self.model.load_state_dict(self.early_stopper.best_weights, strict=False)
+        torch.save(self._collect_weights(), model_file)
 
         for logger in self._iter_loggers():
             logger.finish()

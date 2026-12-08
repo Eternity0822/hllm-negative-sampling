@@ -181,6 +181,7 @@ class HLLMModel(nn.Module):
         temperature=0.07,
         user_model=None,
         project_items=False,
+        force_projection=False,
         learn_temperature=False
     ):
         super().__init__()
@@ -208,7 +209,10 @@ class HLLMModel(nn.Module):
                              "(row i = embedding of vocab token i, row 0 = PAD).")
         if item_embeddings.shape[1] != d_model and not project_items:
             raise ValueError(f"item_embeddings.shape[1]={item_embeddings.shape[1]} != d_model={d_model}; set project_items=True to learn a projection")
-        self.item_projection = nn.Identity() if item_embeddings.shape[1] == d_model else nn.Linear(item_embeddings.shape[1], d_model, bias=False)
+        if item_embeddings.shape[1] == d_model and not force_projection:
+            self.item_projection = nn.Identity()
+        else:
+            self.item_projection = nn.Linear(item_embeddings.shape[1], d_model, bias=False)
         # Optional pretrained causal base model accepting inputs_embeds.
         # Do not load checkpoints or execute remote model code implicitly.
         self.user_model = user_model
@@ -350,3 +354,14 @@ class HLLMModel(nn.Module):
     def forward(self, seq_tokens, time_diffs=None):
         """Preserve the full-vocabulary forward API."""
         return self.score_items(self.encode(seq_tokens, time_diffs))
+
+    def load_trainable_state_dict(self, path):
+        """加载 SeqTrainer(save_mode='trainable') 产出的小 checkpoint（只含可训练参数）。"""
+        state = torch.load(path, map_location='cpu')
+        _, unexpected = self.load_state_dict(state, strict=False)
+        trainable = {name for name, p in self.named_parameters() if p.requires_grad}
+        missing = trainable - set(state)
+        if missing:
+            raise RuntimeError(f"checkpoint 缺少可训练参数: {sorted(missing)[:5]} ... 请确认 --use_lora 等配置与训练时一致")
+        if unexpected:
+            print(f"警告: 忽略 {len(unexpected)} 个多余键")
