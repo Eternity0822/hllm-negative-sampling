@@ -173,9 +173,12 @@ def load_item_embeddings(data_dir, model_type='tinyllama'):
 
 
 def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_decay, device, save_dir, seed, max_seq_len, loss_type='nce', d_model=None, num_negatives=128, accumulation_steps=1, amp=False, learn_temperature=False,
-         curriculum_epoch=None, in_batch_neg=False, q_sample=False, neg_alpha=0.5, backbone='transformer', load_trainable=None, use_lora=False, lora_r=16, lora_alpha=32, llm_name=None):
+         curriculum_epoch=None, in_batch_neg=False, q_sample=False, neg_alpha=0.5, backbone='transformer', load_trainable=None, use_lora=False, lora_r=16, lora_alpha=32, llm_name=None,
+         stage='sft', grpo_group=16, grpo_beta=0.05, grpo_clip_eps=0.2, grpo_reward='shaped', grpo_lambda=0.5, grpo_epochs=2, ref_trainable=None):
     """Main training and evaluation entry point."""
     torch.manual_seed(seed)
+    if stage == 'grpo' and (backbone != 'llm' or not load_trainable):
+        raise ValueError("--stage grpo 需要 --backbone llm 和 --load_trainable outputs/S1/model_trainable.pt")
 
     print("=" * 80)
     print(f"HLLM Model Example on MovieLens ({model_type})")
@@ -267,7 +270,8 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
         llm_name = llm_name or 'TinyLlama/TinyLlama-1.1B-Chat-v1.0'  # 必须与 preprocess_hllm_data.py 一致
         if not use_lora:
             print("⚠️ 警告: --backbone llm 且未加 --use_lora = 全参微调 1.1B，Adam 状态约需 20GB+ 显存，T4 必 OOM")
-        user_model = build_user_llm(llm_name, use_lora=use_lora, lora_r=lora_r, lora_alpha=lora_alpha)
+        user_model = build_user_llm(llm_name, use_lora=use_lora, lora_r=lora_r, lora_alpha=lora_alpha,
+                                    lora_dropout=0.0 if stage == 'grpo' else 0.05)  # RL 阶段关 dropout：保证 ρ 与 KL 度量的是策略变化而非 dropout 噪声
         d_model = user_model.config.hidden_size  # 2048，与缓存 embedding 维度一致
         force_projection = True
 
@@ -290,18 +294,42 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
         model.load_trainable_state_dict(load_trainable)    
     print(f"Number of parameters: {sum(p.numel() for p in model.parameters()):,}")
 
+    ref_model = None
+    if stage == 'grpo':
+        # （入口已校验 backbone==llm 且 load_trainable 非空）
+        # KL 参考 = 冻结的 SFT 模型：必须另建一份 user_model，绝不能与 policy 共享模块（否则 KL 恒为 0）
+        ref_user_model = build_user_llm(llm_name, use_lora=use_lora, lora_r=lora_r, lora_alpha=lora_alpha)  # ref 走 eval，dropout 无影响
+        ref_model = HLLMModel(
+            item_embeddings=item_embeddings,
+            vocab_size=vocab_size,
+            d_model=d_model,
+            n_heads=n_heads,
+            n_layers=n_layers,
+            max_seq_len=max_seq_len,
+            dropout=0.1,
+            project_items=True,
+            learn_temperature=learn_temperature,
+            user_model=ref_user_model,
+            force_projection=force_projection,
+        )
+        ref_model.load_trainable_state_dict(ref_trainable or load_trainable)
+        ref_model.eval()
+        print("✅ GRPO 参考模型就绪（SFT 权重，冻结）")
+
     # Create trainer
     print("\nCreating trainer...")
     # Configure loss function parameters
-    if loss_type == 'sampled_softmax':
+    if stage == 'grpo':
+        loss_type = 'sampled_softmax'  # 借用 q_table/in_batch_neg/q_sample 管线；实际目标由 GRPO 损失替换
+        loss_params = {'num_negatives': max(grpo_group - 1, 1)}  # 池大小 = 组大小 - 1；RL 不设 0.99 假负例过滤
+    elif loss_type == 'sampled_softmax':
         loss_params = {'num_negatives': num_negatives, 'negative_similarity_threshold': 0.99}
     elif loss_type == 'nce':
         loss_params = {"temperature": 1.0, "ignore_index": 0}
     else:
         loss_params = {"ignore_index": 0}
 
-    trainer = SeqTrainer(
-        model,
+    trainer_common = dict(
         optimizer_fn=torch.optim.Adam,
         optimizer_params={
             "lr": learning_rate,
@@ -321,7 +349,23 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
         curriculum_epoch=curriculum_epoch,
         save_mode='trainable' if backbone == 'llm' else 'full',
     )
-    print(f"✅ 使用 {loss_type.upper()} Loss 函数")
+    if stage == 'grpo':
+        from torch_rechub.trainers.grpo_trainer import GRPOSeqTrainer
+        trainer_common.pop('curriculum_epoch')  # GRPO 无课程概念
+        trainer = GRPOSeqTrainer(
+            model,
+            ref_model=ref_model,
+            grpo_epochs=grpo_epochs,
+            beta=grpo_beta,
+            clip_eps=grpo_clip_eps,
+            reward=grpo_reward,
+            lambda_sim=grpo_lambda,
+            **trainer_common,
+        )
+        print(f"✅ GRPO 后训练：reward={grpo_reward}, group={grpo_group}, beta={grpo_beta}, inner_epochs={grpo_epochs}")
+    else:
+        trainer = SeqTrainer(model, **trainer_common)
+        print(f"✅ 使用 {loss_type.upper()} Loss 函数")
 
     # Train model
     print("\nStart training...")
@@ -412,6 +456,15 @@ Examples:
     parser.add_argument('--lora_r', type=int, default=16)
     parser.add_argument('--lora_alpha', type=int, default=32)
     parser.add_argument('--load_trainable', default=None, help='加载 model_trainable.pt（预训练→SFT、SFT→GRPO 的续训入口）')
+
+    parser.add_argument('--stage', default='sft', choices=['sft', 'grpo'], help='sft=阶段2监督微调；grpo=阶段3组相对策略优化')
+    parser.add_argument('--grpo_group', type=int, default=16, help='GRPO 组大小 = 1 正例 + (group-1) 负例池')
+    parser.add_argument('--grpo_beta', type=float, default=0.05, help='KL(πθ‖πref) 系数')
+    parser.add_argument('--grpo_clip_eps', type=float, default=0.2, help='PPO 裁剪半径')
+    parser.add_argument('--grpo_reward', default='shaped', choices=['shaped', 'hit', 'rank'], help='reward 形状（消融维度）')
+    parser.add_argument('--grpo_lambda', type=float, default=0.5, help='shaped reward 中语义相似度项系数')
+    parser.add_argument('--grpo_epochs', type=int, default=2, help='每次 rollout 的内更新次数')
+    parser.add_argument('--ref_trainable', default=None, help='GRPO 参考模型 checkpoint，默认同 --load_trainable（SFT 权重）')
     
     args = parser.parse_args()
 
@@ -444,5 +497,13 @@ Examples:
         args.use_lora,
         args.lora_r,
         args.lora_alpha,
-        args.llm_name
+        args.llm_name,
+        args.stage,
+        args.grpo_group,
+        args.grpo_beta,
+        args.grpo_clip_eps,
+        args.grpo_reward,
+        args.grpo_lambda,
+        args.grpo_epochs,
+        args.ref_trainable
     )
