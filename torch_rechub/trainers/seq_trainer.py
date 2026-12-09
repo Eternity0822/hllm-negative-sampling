@@ -388,14 +388,21 @@ class SeqTrainer(object):
         next_tokens.scatter_(1, last.unsqueeze(1), targets.reshape(-1, 1))
         return next_tokens.masked_fill(seq_tokens.eq(0), 0)
 
-    def _sampled_loss(self, states, seq_tokens, targets, generator=None):
-        labels = self._next_tokens(seq_tokens, targets) # [B, L]
-        valid = labels.ne(0)
-        positive_ids = labels[valid] # 把 [32, 50] 中所有 True 位置的标量取出来，压成一维 [N_valid]
-        states = states[valid] # states 原本 [B, L, D]，按 [B, L] 的 bool 掩码索引前两维，得到 [N_valid, D]
-        n_states = states.size(0)
+    def _sample_negatives(self, positive_ids, generator=None):
+        """负例池采样（in-batch / 流行度 q / 均匀回退 + logQ 修正），SFT 与 GRPO 共用。
 
-        # 负例预算分配：两种来源都开时各占一半；只开一种时全部来自该来源；都不开时均匀随机（B2 基线）
+        逻辑与原 _sampled_loss 内联版本逐行一致：
+        预算分配：两种来源都开时各占一半；只开一种时全部来自该来源；都不开时均匀随机（B2 基线）。
+
+        Args:
+            positive_ids (Tensor): [N] 本 batch 的真实正例 id，同时充当 in-batch 负例池。
+            generator: 可选随机源（评估时固定候选，保证可复现）。
+        Returns:
+            negatives (Tensor): [P] 负例 id。
+            logq (Tensor): [P] 对应 log q，用于 logQ 偏差修正（均匀回退时为 0）。
+        """
+        n_states = positive_ids.numel()
+
         # k_ib: batch 内负采样的样本数 k_q: 流行度反变换采样的样本数
         k_ib = k_q = 0
         if self.in_batch_neg and self.q_sample:
@@ -405,7 +412,7 @@ class SeqTrainer(object):
             k_ib = self.num_negatives
         elif self.q_sample:
             k_q = self.num_negatives
-        
+
         neg_list, logq_list = [], []
         if k_ib > 0:
             # M1/M3：in-batch 负例（本 batch 其他位置的 positive）
@@ -426,8 +433,16 @@ class SeqTrainer(object):
             # 回退：均匀随机（= B2 基线行为）可能抽到重复的 id
             neg_list.append(torch.randint(1, self.model.vocab_size, (self.num_negatives,), device=self.device, generator=generator))
             logq_list.append(torch.zeros(self.num_negatives, dtype=torch.float32, device=self.device))
-        negatives = torch.cat(neg_list)
-        logq = torch.cat(logq_list)
+        return torch.cat(neg_list), torch.cat(logq_list)
+
+    def _sampled_loss(self, states, seq_tokens, targets, generator=None):
+        labels = self._next_tokens(seq_tokens, targets) # [B, L]
+        valid = labels.ne(0)
+        positive_ids = labels[valid] # 把 [32, 50] 中所有 True 位置的标量取出来，压成一维 [N_valid]
+        states = states[valid] # states 原本 [B, L, D]，按 [B, L] 的 bool 掩码索引前两维，得到 [N_valid, D]
+
+        # 负例池采样（含预算分配与 logQ 修正）已抽为 _sample_negatives，SFT 与 GRPO 共用
+        negatives, logq = self._sample_negatives(positive_ids, generator=generator)
         
         # paired = True 只计算 states 与 positive_ids 对应的 embedding 相乘求和
         positive_scores = self.model.score_items(states, positive_ids, paired=True).unsqueeze(1) # [N_valid, 1] 每个 query 对正样本的打分

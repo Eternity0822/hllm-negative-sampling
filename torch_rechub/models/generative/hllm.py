@@ -342,7 +342,14 @@ class HLLMModel(nn.Module):
             scale = self.logit_scale.exp()
         else: # logit_scale 默认为 None
             scale = 1.0 / self.temperature
-        logits = (states * items).sum(dim=-1) if paired else torch.matmul(states, items.t()) # 对每个物品打分
+        if paired:
+            # item_ids 一维 [B]：state i 配 item i；二维 [B, G]：该行所有 item 配同一 state（GRPO 组内打分）
+            if item_ids is not None and item_ids.dim() == 2:
+                logits = (states.unsqueeze(1) * items).sum(dim=-1)
+            else:
+                logits = (states * items).sum(dim=-1)
+        else:
+            logits = torch.matmul(states, items.t()) # 对每个物品打分
 
         return logits * scale # [B, L, V] 用户在过去每个时刻对所有物品的打分
 
