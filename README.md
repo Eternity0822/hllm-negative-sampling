@@ -91,52 +91,63 @@ python examples/generative/data/ml-1m/preprocess_hllm_data.py --model_type tinyl
 公共参数：`--model_type tinyllama --max_seq_len 50 --seed 2022 --device cuda`（LLM 阶段另加 `--backbone llm --use_lora --batch_size 16 --amp`）。
 
 ```bash
-# B：基线，小编码器全词表 CE
+# B：基线对照（原生小 transformer）：
 python examples/generative/run_hllm_movielens.py \
-    --backbone transformer --loss_type cross_entropy \
-    --epoch 10 --batch_size 64 --learning_rate 1e-3 \
-    --save_dir outputs/B
+    --backbone transformer \
+    --loss_type cross_entropy \
+    --max_seq_len 50 --epoch 10 \
+    --batch_size 64 --learning_rate 1e-3 \
+    --seed 2022 --device cuda --save_dir outputs/B
 
-# L-P：预训练（全词表 CE，3 epoch）
+# L-P 预训练：User LLM 换为 TinyLlama-1.1B 在全词表上预训练
 python examples/generative/run_hllm_movielens.py \
-    --backbone llm --use_lora --loss_type cross_entropy \
-    --epoch 3 --learning_rate 1e-4 \
-    --save_dir outputs/P
+    --backbone llm --use_lora \
+    --loss_type cross_entropy \
+    --max_seq_len 50 --batch_size 8 --accumulation_steps 16 --amp \
+    --learning_rate 1e-4 --weight_decay 1e-5 \
+    --epoch 3 --seed 2022 --device cuda --save_dir outputs/P
 
-# L-S0：SFT，均匀随机负例（7 epoch，续训预训练工件）
+# L-S0（对照组：P → 均匀负例 SFT）
 python examples/generative/run_hllm_movielens.py \
-    --backbone llm --use_lora --loss_type sampled_softmax --num_negatives 128 \
+    --backbone llm --use_lora \
+    --loss_type sampled_softmax \
+    --num_negatives 128 \
     --load_trainable outputs/P/model_trainable.pt \
-    --epoch 7 --learning_rate 1e-4 \
-    --save_dir outputs/S0
+    --max_seq_len 50 --batch_size 8 --accumulation_steps 16 --amp \
+    --learning_rate 1e-4 --weight_decay 1e-5 \
+    --epoch 7 --seed 2022 --device cuda --save_dir outputs/S0
 
-# L-S1：SFT，双源难负例 + logQ（主方法）
+# L-S1（主方法：P → M3 难负例 SFT）：
 python examples/generative/run_hllm_movielens.py \
-    --backbone llm --use_lora --loss_type sampled_softmax --num_negatives 128 \
+    --backbone llm --use_lora \
+    --loss_type sampled_softmax \
+    --in_batch_neg --q_sample --num_negatives 128 --neg_alpha 0.5 \
+    --load_trainable outputs/P/model_trainable.pt \
+    --max_seq_len 50 --batch_size 8 --accumulation_steps 16 --amp \
+    --learning_rate 1e-4 --weight_decay 1e-5 \
+    --epoch 7 --seed 2022 --device cuda --save_dir outputs/S1
+
+# L-S0+GRPO：S0 的 SFT 基础上 GRPO 后训练
+python examples/generative/run_hllm_movielens.py \
+    --backbone llm --use_lora --stage grpo \
+    --load_trainable outputs/S0/model_trainable.pt \
     --in_batch_neg --q_sample \
-    --load_trainable outputs/P/model_trainable.pt \
-    --epoch 7 --learning_rate 1e-4 \
-    --save_dir outputs/S1
+    --grpo_group 16 --grpo_beta 0.05 --grpo_clip_eps 0.2 \
+    --grpo_reward shaped --grpo_lambda 0.5 --grpo_epochs 2 \
+    --max_seq_len 50 --batch_size 16 --amp \
+    --learning_rate 2e-5 --weight_decay 1e-5 \
+    --epoch 3 --seed 2022 --device cuda --save_dir outputs/G_S0
 
-# L-S1+GRPO：GRPO 后训练（L-S0+GRPO 把 load_trainable 换成 outputs/S0/...、save_dir 换成 outputs/G_S0）
+# L-S1+GRPO：S1 的 SFT 基础上 GRPO 后训练
 python examples/generative/run_hllm_movielens.py \
     --backbone llm --use_lora --stage grpo \
     --load_trainable outputs/S1/model_trainable.pt \
     --in_batch_neg --q_sample \
     --grpo_group 16 --grpo_beta 0.05 --grpo_clip_eps 0.2 \
     --grpo_reward shaped --grpo_lambda 0.5 --grpo_epochs 2 \
-    --epoch 3 --learning_rate 2e-5 \
-    --save_dir outputs/G
-```
-
-### 4. 仅评估（不训练）
-
-```bash
-python examples/generative/run_hllm_movielens.py \
-    --backbone llm --use_lora --epoch 0 \
-    --load_trainable outputs/S1/model_trainable.pt \
-    --loss_type sampled_softmax --num_negatives 128 --in_batch_neg --q_sample \
-    --save_dir outputs/S1_eval
+    --max_seq_len 50 --batch_size 16 --amp \
+    --learning_rate 2e-5 --weight_decay 1e-5 \
+    --epoch 3 --seed 2022 --device cuda --save_dir outputs/G_S1
 ```
 
 每次运行结束自动打印 test 集全目录 HR/NDCG@10/50/200。LLM 阶段 checkpoint 仅存可训练部分（`model_trainable.pt`，约 40MB）。
@@ -145,9 +156,9 @@ python examples/generative/run_hllm_movielens.py \
 
 相对 torch-rechub 原仓库的关键改动：
 
-- `torch_rechub/models/generative/user_llm.py`（新增）：加载预训练 LLM 并注入 LoRA（冻结基座）；自动屏蔽 Kaggle 镜像旧版 torchao 与新版 peft 的冲突；
+- `torch_rechub/models/generative/user_llm.py`（新增）：加载预训练 LLM 并注入 LoRA（冻结基座）
 - `torch_rechub/models/generative/hllm.py`：支持 user_model 前向（inputs_embeds + 梯度检查点配套）、`score_items(paired=True)` 一维配对与二维组内打分、`load_trainable_state_dict` 可训练权重加载（含缺失校验）；
-- `torch_rechub/trainers/seq_trainer.py`：`q_table / in_batch_neg / q_sample / curriculum_epoch` 参数与负例课程；负例采样抽为 `_sample_negatives`（SFT 与 GRPO 共用，行为与内联版逐位一致）；`save_mode='trainable'` 落盘与早停联动；
+- `torch_rechub/trainers/seq_trainer.py`：`q_table / in_batch_neg / q_sample / curriculum_epoch` 参数与负例课程；负例采样抽为 `_sample_negatives`（SFT 与 GRPO 共用）；`save_mode='trainable'` 落盘与早停联动；
 - `torch_rechub/basic/rl_loss.py`、`torch_rechub/trainers/grpo_trainer.py`（新增）：GRPO 损失（PPO-clip + k3 KL）与 `GRPOSeqTrainer`（rollout：组构造 / π_old 快照 / reward / 组内标准化优势；内更新复现同一 logQ 与假负例掩码）；
 - `examples/generative/run_hllm_movielens.py`：`--backbone llm --use_lora --load_trainable --stage {sft,grpo} --grpo_*` 等 CLI；三阶段工件（`model_trainable.pt`）串联。
 
