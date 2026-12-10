@@ -53,21 +53,23 @@ class GRPOSeqTrainer(SeqTrainer):
         """
         rows = torch.arange(seq_tokens.size(0), device=self.device)
         last = self._last_positions(seq_tokens)
-        q_states = self.model.encode(seq_tokens, time_diffs)[rows, last]        # 每用户的决策点表征 [B, D]
+        # 当前策略
+        q_states = self.model.encode(seq_tokens, time_diffs)[rows, last]        # 每用户的决策点表征 [B, D]（选最后一个位置的向量）
+        # 冻结的 SFT，KL 的锚点
         ref_states = self.ref_model.encode(seq_tokens, time_diffs)[rows, last]
-        cand, logq = self._sample_negatives(targets)                            # 共享负例池 [P]（M3 采样器）
+        cand, logq = self._sample_negatives(targets)                            # 共享负例池（M3 采样器）批大小为 15
         # 组 = 第 0 列真实目标 + 第 1..P 列负例；logQ 修正使组上 softmax 是全目录分布的一致性估计
-        logits = self.model.score_items(q_states, cand)                         # [B, P]
+        logits = self.model.score_items(q_states, cand)                         # [B, 15]
         ref_logits = self.ref_model.score_items(ref_states, cand)
         clash = targets.unsqueeze(1).eq(cand.unsqueeze(0))                      # 负例撞上本人目标 = 假负例，剔除
-        logits = logits.masked_fill(clash, torch.finfo(logits.dtype).min)
-        ref_logits = ref_logits.masked_fill(clash, torch.finfo(ref_logits.dtype).min)
+        logits = logits.masked_fill(clash, torch.finfo(logits.dtype).min) # [B, 15]
+        ref_logits = ref_logits.masked_fill(clash, torch.finfo(ref_logits.dtype).min) # [B, 15]
         logits, ref_logits = logits - logq.unsqueeze(0), ref_logits - logq.unsqueeze(0)
-        group_ids = torch.cat([targets.unsqueeze(1), cand.expand(targets.size(0), -1)], dim=1)  # [B, G]
+        group_ids = torch.cat([targets.unsqueeze(1), cand.expand(targets.size(0), -1)], dim=1)  # 正样本和负样本 id 拼起来 [B, 16]
         pos = self.model.score_items(q_states, targets, paired=True)            # [B] 正列原始分（正例不做 logQ 修正）
         ref_pos = self.ref_model.score_items(ref_states, targets, paired=True)
-        old_logp = F.log_softmax(torch.cat([pos.unsqueeze(1), logits], dim=1).float(), dim=-1)
-        ref_logp = F.log_softmax(torch.cat([ref_pos.unsqueeze(1), ref_logits], dim=1).float(), dim=-1)
+        old_logp = F.log_softmax(torch.cat([pos.unsqueeze(1), logits], dim=1).float(), dim=-1) # 当前策略对组内样本的概率 [B, G]
+        ref_logp = F.log_softmax(torch.cat([ref_pos.unsqueeze(1), ref_logits], dim=1).float(), dim=-1) # SFT 对组内样本的概率 [B, G]
 
         # ---- reward：三种形状（消融维度） ----
         rewards = torch.zeros_like(old_logp)
@@ -80,12 +82,12 @@ class GRPOSeqTrainer(SeqTrainer):
             rewards[:, 1:] = self.lambda_sim * sim
 
         # ---- 组内标准化优势：GRPO 用组均值当基线，砍掉 PPO 的 critic ----
-        valid = torch.isfinite(old_logp)
+        valid = torch.isfinite(old_logp) # [B, G]
         cnt = valid.sum(dim=1, keepdim=True).clamp_min(1)
-        r = rewards * valid
+        r = rewards * valid # 有效的 rewards
         mean = r.sum(dim=1, keepdim=True) / cnt
         var = (((rewards - mean) ** 2) * valid).sum(dim=1, keepdim=True) / cnt
-        adv = (rewards - mean) / (var.sqrt() + 1e-4) * valid
+        adv = (rewards - mean) / (var.sqrt() + 1e-4) * valid # 组内标准化优势 # [B, G]
         return group_ids, old_logp, ref_logp, adv, valid, logq, clash
 
     def train_one_epoch(self, data_loader, epoch, log_interval=10):
@@ -101,18 +103,20 @@ class GRPOSeqTrainer(SeqTrainer):
             seq_time_diffs = seq_time_diffs.to(self.device)
             targets = targets.to(self.device).reshape(-1)
 
+            # π_old/ref
             group_ids, old_logp, ref_logp, adv, valid, logq, clash = self._rollout(seq_tokens, seq_time_diffs, targets)
             rows = torch.arange(seq_tokens.size(0), device=self.device)
             last = self._last_positions(seq_tokens)
 
             for _ in range(self.grpo_epochs):
                 with torch.autocast(device_type=self.device.type, enabled=self.amp):
-                    q_states = self.model.encode(seq_tokens, seq_time_diffs)[rows, last]
+                    q_states = self.model.encode(seq_tokens, seq_time_diffs)[rows, last] # [B, D]
                     raw = self.model.score_items(q_states, group_ids, paired=True).float()  # [B, G]
                     # 第 1.. 列补上与 rollout 同一套 logQ 修正与假负例 mask，
                     # 保证 π_θ 与 π_old/ref 在完全相同的候选集与偏置下归一化（ρ 才有意义）
                     pool = raw[:, 1:] - logq.unsqueeze(0)
                     pool = pool.masked_fill(clash, torch.finfo(raw.dtype).min)
+                    # π_θ
                     policy_logp = F.log_softmax(torch.cat([raw[:, :1], pool], dim=1), dim=-1)
                     loss, metrics = grpo_loss(policy_logp, ref_logp, old_logp, adv, valid,
                                               beta=self.beta, clip_eps=self.clip_eps)
