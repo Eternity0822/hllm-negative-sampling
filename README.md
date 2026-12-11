@@ -56,8 +56,8 @@ HLLM（[ByteDance 原始工作](https://github.com/bytedance/HLLM)）：物品�
 Python ≥ 3.9，PyTorch（CUDA 版）。
 
 ```bash
-git clone https://github.com/Eternity0822/hllm-negative-sampling.git
-cd hllm-negative-sampling
+git clone https://github.com/Eternity0822/hllm-sft.git
+cd hllm-sft
 pip install -r requirements.txt
 ```
 
