@@ -12,7 +12,7 @@ HLLM（[ByteDance 原始工作](https://github.com/bytedance/HLLM)）：物品�
 
 1. **L-P（预训练）**：User 塔换 TinyLlama-1.1B，冻结基座 + LoRA（r=16/α=32，注入 q/k/v/o，约 5.8M 可训练参数），全词表 next-item 交叉熵，3 个 epoch；
 2. **L-S0 / L-S1（SFT）**：在预训练 checkpoint 上继续采样 softmax 训练。L-S1 使用**双源难负例**——一半取自本 batch 其他位置的真实交互物品（in-batch），一半按流行度 q ∝ (freq+1)^0.5 从目录采样——并对两侧统一施加 `logits − log q` 的 **logQ 采样偏置修正**，同时保留自冲突 mask 与 cosine 0.99 假负例过滤。L-S0 为均匀随机负例对照；
-3. **GRPO 后训练（实现 + 负结果归因）**：组 = {真实目标} ∪ 共享负例池，组内标准化优势（免 critic）、PPO-clip 信任域、k3 无偏低 KL 锚定冻结 SFT 参考模型、组内 logQ 一致性修正；实验为负收益，归因见下文。
+3. **GRPO 后训练（全目录策略）**：策略 π_θ(item|user) 定义在全目录 softmax 上（与评估同刻度），组 = 从 π_θ 自身采样 G 个动作（真实探索），reward 因采样结果而异（命中=1，未命中按语义相似度给部分奖励），组内标准化优势（免 critic）、PPO-clip 信任域、k3 无偏低 KL 锚定冻结 SFT 参考模型；
 
 ## 实验结果
 
@@ -127,24 +127,22 @@ python examples/generative/run_hllm_movielens.py \
     --learning_rate 1e-4 --weight_decay 1e-5 \
     --epoch 7 --seed 2022 --device cuda --save_dir outputs/S1
 
-# L-S0+GRPO：S0 的 SFT 基础上 GRPO 后训练
+# L-S0+GRPO：S0 的 SFT 基础上 GRPO 后训练（全目录策略）
 python examples/generative/run_hllm_movielens.py \
     --backbone llm --use_lora --stage grpo \
     --load_trainable outputs/S0/model_trainable.pt \
-    --in_batch_neg --q_sample \
-    --grpo_group 16 --grpo_beta 0.05 --grpo_clip_eps 0.2 \
-    --grpo_reward shaped --grpo_lambda 0.5 --grpo_epochs 2 \
+    --grpo_group 64 --grpo_beta 0.5 --grpo_clip_eps 0.2 \
+    --grpo_reward shaped --grpo_lambda 0.5 --grpo_epochs 4 \
     --max_seq_len 50 --batch_size 16 --amp \
     --learning_rate 2e-5 --weight_decay 1e-5 \
     --epoch 3 --seed 2022 --device cuda --save_dir outputs/G_S0
 
-# L-S1+GRPO：S1 的 SFT 基础上 GRPO 后训练
+# L-S1+GRPO：S1 的 SFT 基础上 GRPO 后训练（全目录策略）
 python examples/generative/run_hllm_movielens.py \
     --backbone llm --use_lora --stage grpo \
     --load_trainable outputs/S1/model_trainable.pt \
-    --in_batch_neg --q_sample \
-    --grpo_group 16 --grpo_beta 0.05 --grpo_clip_eps 0.2 \
-    --grpo_reward shaped --grpo_lambda 0.5 --grpo_epochs 2 \
+    --grpo_group 64 --grpo_beta 0.5 --grpo_clip_eps 0.2 \
+    --grpo_reward shaped --grpo_lambda 0.5 --grpo_epochs 4 \
     --max_seq_len 50 --batch_size 16 --amp \
     --learning_rate 2e-5 --weight_decay 1e-5 \
     --epoch 3 --seed 2022 --device cuda --save_dir outputs/G_S1
@@ -159,7 +157,7 @@ python examples/generative/run_hllm_movielens.py \
 - `torch_rechub/models/generative/user_llm.py`（新增）：加载预训练 LLM 并注入 LoRA（冻结基座）
 - `torch_rechub/models/generative/hllm.py`：支持 user_model 前向（inputs_embeds + 梯度检查点配套）、`score_items(paired=True)` 一维配对与二维组内打分、`load_trainable_state_dict` 可训练权重加载（含缺失校验）；
 - `torch_rechub/trainers/seq_trainer.py`：`q_table / in_batch_neg / q_sample / curriculum_epoch` 参数与负例课程；负例采样抽为 `_sample_negatives`（SFT 与 GRPO 共用）；`save_mode='trainable'` 落盘与早停联动；
-- `torch_rechub/basic/rl_loss.py`、`torch_rechub/trainers/grpo_trainer.py`（新增）：GRPO 损失（PPO-clip + k3 KL）与 `GRPOSeqTrainer`（rollout：组构造 / π_old 快照 / reward / 组内标准化优势；内更新复现同一 logQ 与假负例掩码）；
+- `torch_rechub/basic/rl_loss.py`、`torch_rechub/trainers/grpo_trainer.py`（新增）：GRPO 损失（PPO-clip + k3 KL）与 `GRPOSeqTrainer`（全目录策略 rollout：从 π_θ 采样 G 个动作 / π_old 快照 / reward / 组内标准化优势；内更新在全目录 softmax 上复现 π_θ 的采样动作概率）；
 - `examples/generative/run_hllm_movielens.py`：`--backbone llm --use_lora --load_trainable --stage {sft,grpo} --grpo_*` 等 CLI；三阶段工件（`model_trainable.pt`）串联。
 
 ## 致谢

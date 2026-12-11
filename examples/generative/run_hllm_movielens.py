@@ -320,8 +320,8 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
     print("\nCreating trainer...")
     # Configure loss function parameters
     if stage == 'grpo':
-        loss_type = 'sampled_softmax'  # 借用 q_table/in_batch_neg/q_sample 管线；实际目标由 GRPO 损失替换
-        loss_params = {'num_negatives': max(grpo_group - 1, 1)}  # 池大小 = 组大小 - 1；RL 不设 0.99 假负例过滤
+        loss_type = 'sampled_softmax'  # 借用父类构造验证（需要 encode/score_items/vocab_size）
+        loss_params = {'num_negatives': grpo_group}  # GRPO 中复用为采样动作数 G
     elif loss_type == 'sampled_softmax':
         loss_params = {'num_negatives': num_negatives, 'negative_similarity_threshold': 0.99}
     elif loss_type == 'nce':
@@ -343,15 +343,13 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
         loss_params=loss_params,
         accumulation_steps=accumulation_steps,
         amp=amp,
-        q_table=q_table,
-        in_batch_neg=in_batch_neg,
-        q_sample=q_sample,
         curriculum_epoch=curriculum_epoch,
         save_mode='trainable' if backbone == 'llm' else 'full',
     )
     if stage == 'grpo':
         from torch_rechub.trainers.grpo_trainer import GRPOSeqTrainer
         trainer_common.pop('curriculum_epoch')  # GRPO 无课程概念
+        # 全目录 GRPO 不再依赖 in_batch_neg / q_sample / q_table
         trainer = GRPOSeqTrainer(
             model,
             ref_model=ref_model,
@@ -362,8 +360,11 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
             lambda_sim=grpo_lambda,
             **trainer_common,
         )
-        print(f"✅ GRPO 后训练：reward={grpo_reward}, group={grpo_group}, beta={grpo_beta}, inner_epochs={grpo_epochs}")
+        print(f"✅ GRPO 后训练（全目录策略）：reward={grpo_reward}, group={grpo_group}, beta={grpo_beta}, inner_epochs={grpo_epochs}")
     else:
+        trainer_common['q_table'] = q_table
+        trainer_common['in_batch_neg'] = in_batch_neg
+        trainer_common['q_sample'] = q_sample
         trainer = SeqTrainer(model, **trainer_common)
         print(f"✅ 使用 {loss_type.upper()} Loss 函数")
 
@@ -458,12 +459,12 @@ Examples:
     parser.add_argument('--load_trainable', default=None, help='加载 model_trainable.pt（预训练→SFT、SFT→GRPO 的续训入口）')
 
     parser.add_argument('--stage', default='sft', choices=['sft', 'grpo'], help='sft=阶段2监督微调；grpo=阶段3组相对策略优化')
-    parser.add_argument('--grpo_group', type=int, default=16, help='GRPO 组大小 = 1 正例 + (group-1) 负例池')
-    parser.add_argument('--grpo_beta', type=float, default=0.05, help='KL(πθ‖πref) 系数')
+    parser.add_argument('--grpo_group', type=int, default=64, help='GRPO 组大小 = 从 π_θ 采样的动作数（建议 32~128，需足够使目标被采到）')
+    parser.add_argument('--grpo_beta', type=float, default=0.5, help='KL(πθ‖πref) 系数，建议 0.3~1.0')
     parser.add_argument('--grpo_clip_eps', type=float, default=0.2, help='PPO 裁剪半径')
-    parser.add_argument('--grpo_reward', default='shaped', choices=['shaped', 'hit', 'rank'], help='reward 形状（消融维度）')
-    parser.add_argument('--grpo_lambda', type=float, default=0.5, help='shaped reward 中语义相似度项系数')
-    parser.add_argument('--grpo_epochs', type=int, default=2, help='每次 rollout 的内更新次数')
+    parser.add_argument('--grpo_reward', default='shaped', choices=['shaped', 'hit'], help='reward 形状：hit=二值命中，shaped=命中+语义相似度稠密')
+    parser.add_argument('--grpo_lambda', type=float, default=0.5, help='shaped reward 中非命中动作的语义相似度系数')
+    parser.add_argument('--grpo_epochs', type=int, default=4, help='每次 rollout 的内更新次数（>=2 时 PPO-clip 生效）')
     parser.add_argument('--ref_trainable', default=None, help='GRPO 参考模型 checkpoint，默认同 --load_trainable（SFT 权重）')
     
     args = parser.parse_args()
