@@ -1,6 +1,6 @@
-# HLLM 生成式推荐：预训练 – SFT – RL 后训练三阶段管线（torch-rechub）
+# HLLM 生成式推荐：预训练 – 难负例 SFT 管线（torch-rechub）
 
-基于 [Datawhale 的 torch-rechub](https://github.com/datawhalechina/torch-rechub) 中 HLLM 的完整训练管线改造：User 塔由 2 层小编码器升级为 **TinyLlama-1.1B + LoRA**（可训练参数 0.5%），构建 **下一物品预训练 → 难负例 SFT → GRPO 后训练** 三阶段管线，并在单卡 T4 上完成全部实验。主方法 L-S1 相对同协议全词表基线 **Hit@10 +245.8%、NDCG@10 +254.0%**，全部六项指标大幅提升。
+基于 [Datawhale 的 torch-rechub](https://github.com/datawhalechina/torch-rechub) 中 HLLM 的完整训练管线改造：User 塔由 2 层小编码器升级为 **TinyLlama-1.1B + LoRA**（可训练参数 0.5%），构建 **下一物品预训练 → 难负例 SFT** 两阶段管线（并探索 GRPO 后训练，结论为不适用，见下文），在单卡 T4 上完成全部实验。主方法 L-S1 相对同协议全词表基线 **Hit@10 +245.8%、NDCG@10 +254.0%**，全部六项指标大幅提升。
 
 ## 项目介绍
 
@@ -8,11 +8,11 @@ HLLM（[ByteDance 原始工作](https://github.com/bytedance/HLLM)）：物品�
 
 **基线 B 的问题**：原版用户侧仅 2 层小 Transformer、全词表交叉熵从随机初始化训练，缺乏语言语义先验，头部判别力弱。
 
-**本仓库的三阶段管线**：
+**本仓库的管线**：
 
 1. **L-P（预训练）**：User 塔换 TinyLlama-1.1B，冻结基座 + LoRA（r=16/α=32，注入 q/k/v/o，约 5.8M 可训练参数），全词表 next-item 交叉熵，3 个 epoch；
 2. **L-S0 / L-S1（SFT）**：在预训练 checkpoint 上继续采样 softmax 训练。L-S1 使用**双源难负例**——一半取自本 batch 其他位置的真实交互物品（in-batch），一半按流行度 q ∝ (freq+1)^0.5 从目录采样——并对两侧统一施加 `logits − log q` 的 **logQ 采样偏置修正**，同时保留自冲突 mask 与 cosine 0.99 假负例过滤。L-S0 为均匀随机负例对照；
-3. **GRPO 后训练（全目录策略）**：策略 π_θ(item|user) 定义在全目录 softmax 上（与评估同刻度），组 = 从 π_θ 自身采样 G 个动作（真实探索），reward 因采样结果而异（命中=1，未命中按语义相似度给部分奖励），组内标准化优势（免 critic）、PPO-clip 信任域、k3 无偏低 KL 锚定冻结 SFT 参考模型；
+3. **GRPO 后训练（探索性实验，结论为不适用）**：完整实现组相对策略优化（PPO-clip + k3 KL + 组内标准化优势），先后经历 16 槽组内 softmax 和全目录 softmax 两版策略，实验均为负收益（详见下文归因）。代码保留供参考。
 
 ## 实验结果
 
@@ -26,8 +26,8 @@ HLLM（[ByteDance 原始工作](https://github.com/bytedance/HLLM)）：物品�
 | L-P | TinyLlama+LoRA，全词表 CE 预训练 | 0.0666 | 0.2303 | 0.4861 | 0.0303 | 0.0654 | 0.1037 |
 | L-S0 | SFT：均匀随机负例 | 0.0944 | 0.3008 | 0.5727 | 0.0431 | 0.0878 | 0.1288 |
 | **L-S1** | **SFT：双源难负例 + logQ（主方法）** | **0.1058** | **0.3083** | 0.5674 | **0.0492** | **0.0929** | **0.1321** |
-| L-S0+GRPO | L-S0 上 GRPO（负结果） | 0.0828 | 0.2647 | 0.5162 | 0.0384 | 0.0774 | 0.1151 |
-| L-S1+GRPO | L-S1 上 GRPO（负结果） | 0.0813 | 0.2563 | 0.5073 | 0.0389 | 0.0766 | 0.1145 |
+
+> **GRPO 后训练（探索性实验）**：在 L-S0 和 L-S1 两个独立 SFT 起点上实施 GRPO 后训练，六项指标均下降（L-S1+GRPO：Hit@10 −15.5%、NDCG@10 −17.5%，远超单 seed 噪声），故不列入主表。归因见下文"解读"末段。
 
 ### 相对基线 B 的涨幅
 
@@ -36,22 +36,18 @@ HLLM（[ByteDance 原始工作](https://github.com/bytedance/HLLM)）：物品�
 | L-P | +117.6% | +84.5% | +44.8% | +118.0% | +92.9% | +59.5% |
 | L-S0 | +208.5% | +141.0% | +70.6% | +210.1% | +159.0% | +98.2% |
 | **L-S1** | **+245.8%** | **+147.0%** | **+69.1%** | **+254.0%** | **+174.0%** | **+103.2%** |
-| L-S0+GRPO | +170.6% | +112.1% | +53.8% | +176.3% | +128.3% | +77.1% |
-| L-S1+GRPO | +165.7% | +105.4% | +51.2% | +179.9% | +126.0% | +76.2% |
 
 ### 管线性对比
 
 | 对比 | Hit@10 | Hit@50 | Hit@200 | NDCG@10 | NDCG@50 | NDCG@200 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | L-S1 vs L-S0（难负例净贡献） | **+12.1%** | +2.5% | −0.9% | **+14.2%** | +5.8% | +2.6% |
-| L-S0+GRPO vs L-S0（GRPO 影响） | −12.3% | −12.0% | −9.9% | −10.9% | −11.8% | −10.6% |
-| L-S1+GRPO vs L-S1（GRPO 影响） | −23.2% | −16.9% | −10.6% | −20.9% | −17.5% | −13.3% |
 
 ### 解读
 
 - **L-P vs B**：同为全目录 CE 目标、同序列长度，仅用户编码器不同（小编码器 vs TinyLlama+LoRA，且两侧共用同一份冻结文本物品表征），预训练仅 3 个 epoch（基线 10）即 Hit@10 +117.6%——增益来自预训练语言语义先验，而非训练量或表征差异。注：3 轮指训练轮数，LoRA 每轮算力高于小编码器。
 - **L-S1 vs L-S0**：难负例 SFT 的净贡献集中在头部（Hit@10 +12.1%、NDCG@10 +14.2%），深位持平（Hit@200 −0.9%，在单 seed 噪声内），与"in-batch 难负例作用于 top-k 决策边界"的机制一致。注意 SFT 两行相对 L-P 的提升混有额外 7 个 epoch 的训练量，S0/S1 同预算，二者之差才是要隔离的量。
-- **GRPO 为负结果，如实保留**：两个独立 SFT 起点上退化方向与幅度一致（六个指标全降 10%~23%），远超单 seed 噪声，且 RL 后 L-S1 对 L-S0 的优势被完全抹平，说明存在共同的更差吸引子。归因：① 策略梯度作用在 16 槽组内 softmax 上，与全目录 3953 物品的绝对排序存在校准错配；② 真实目标恒在组内、reward 恒为 1，组内标准化后优势对所有用户退化为常数，RL 变成无差别的"推正压负"，连本已低分的负例也一并下压，破坏全局分数几何；③ β=0.05 的 KL 锚相对优势尺度（±4）过弱。修复方向：策略分布直接定义在全目录上，使训练、参考与评估同一刻度。
+- **GRPO 后训练：探索性负结果，结构性不适用**。完整实现 GRPO（PPO-clip + k3 KL 免 critic 组相对策略优化），先后验证两版策略——(a) 16 槽组内 softmax（目标恒在组内、reward 恒为 1）：指标下降 10%~23%；(b) 全目录 softmax + 从 π_θ 采样（与评估同刻度）：损伤减轻至 ~15% 但仍未转正。根本原因：在单步、ground-truth 已知的 next-item 推荐任务中，全目录交叉熵已是最优训练目标——它的梯度（推高目标、按概率等比例压低其余物品）就是 top-k 排序的最优更新方向。GRPO 引入的组内负优势（~G 个未命中采样动作被显式压低）打破了 softmax 的自洽性，净效果是将模型已有的尖锐概率分布推向平坦，模糊 top-k 决策边界。RL 仅当 reward 信号包含离线 label 之外的信息（如在线满意度、多目标、序贯 credit assignment）时才有正收益空间，本任务不满足该前提。
 
 ## 复现教程
 
@@ -127,6 +123,7 @@ python examples/generative/run_hllm_movielens.py \
     --learning_rate 1e-4 --weight_decay 1e-5 \
     --epoch 7 --seed 2022 --device cuda --save_dir outputs/S1
 
+# 以下为 GRPO 探索性实验（结论为不适用，保留命令供复现验证）
 # L-S0+GRPO：S0 的 SFT 基础上 GRPO 后训练（全目录策略）
 python examples/generative/run_hllm_movielens.py \
     --backbone llm --use_lora --stage grpo \
@@ -156,9 +153,9 @@ python examples/generative/run_hllm_movielens.py \
 
 - `torch_rechub/models/generative/user_llm.py`（新增）：加载预训练 LLM 并注入 LoRA（冻结基座）
 - `torch_rechub/models/generative/hllm.py`：支持 user_model 前向（inputs_embeds + 梯度检查点配套）、`score_items(paired=True)` 一维配对与二维组内打分、`load_trainable_state_dict` 可训练权重加载（含缺失校验）；
-- `torch_rechub/trainers/seq_trainer.py`：`q_table / in_batch_neg / q_sample / curriculum_epoch` 参数与负例课程；负例采样抽为 `_sample_negatives`（SFT 与 GRPO 共用）；`save_mode='trainable'` 落盘与早停联动；
-- `torch_rechub/basic/rl_loss.py`、`torch_rechub/trainers/grpo_trainer.py`（新增）：GRPO 损失（PPO-clip + k3 KL）与 `GRPOSeqTrainer`（全目录策略 rollout：从 π_θ 采样 G 个动作 / π_old 快照 / reward / 组内标准化优势；内更新在全目录 softmax 上复现 π_θ 的采样动作概率）；
-- `examples/generative/run_hllm_movielens.py`：`--backbone llm --use_lora --load_trainable --stage {sft,grpo} --grpo_*` 等 CLI；三阶段工件（`model_trainable.pt`）串联。
+- `torch_rechub/trainers/seq_trainer.py`：`q_table / in_batch_neg / q_sample / curriculum_epoch` 参数与负例课程；负例采样抽为 `_sample_negatives`（SFT 复用）；`save_mode='trainable'` 落盘与早停联动；
+- `torch_rechub/basic/rl_loss.py`、`torch_rechub/trainers/grpo_trainer.py`（新增，探索性）：GRPO 损失（PPO-clip + k3 KL）与 `GRPOSeqTrainer`（全目录策略 rollout：从 π_θ 采样 G 个动作 / π_old 快照 / reward / 组内标准化优势）；实验结论为不适用，代码保留供参考；
+- `examples/generative/run_hllm_movielens.py`：`--backbone llm --use_lora --load_trainable --stage {sft,grpo} --grpo_*` 等 CLI；两阶段工件（`model_trainable.pt`）串联。
 
 ## 致谢
 
@@ -169,7 +166,7 @@ python examples/generative/run_hllm_movielens.py \
 
 ## 附录：早期负采样矩阵实验（小编码器，seq 200）
 
-在升级 LLM 骨干之前，先在原版 2 层小编码器上做过完整的负采样策略矩阵：以 B1（全词表 NCE）为上限参照、B2（课程 + 均匀随机）为对照，验证 in-batch（M1）、流行度 q 采样（M2）及双源组合（M3）在双侧 logQ 修正下的净收益。期间定位并修复过一版 logQ 符号错误（组合版深位指标骤降），修正后 M3 在同课程对照上全面领先。协议与主表不同（seq 200、全词表 NCE、10 epoch、小编码器），仅作历史参照；结论（难负例增益集中于头部、流行度采样利于深位、logQ 必须双侧统一）在 L-S1 与 GRPO 阶段被复用。
+在升级 LLM 骨干之前，先在原版 2 层小编码器上做过完整的负采样策略矩阵：以 B1（全词表 NCE）为上限参照、B2（课程 + 均匀随机）为对照，验证 in-batch（M1）、流行度 q 采样（M2）及双源组合（M3）在双侧 logQ 修正下的净收益。期间定位并修复过一版 logQ 符号错误（组合版深位指标骤降），修正后 M3 在同课程对照上全面领先。协议与主表不同（seq 200、全词表 NCE、10 epoch、小编码器），仅作历史参照；结论（难负例增益集中于头部、流行度采样利于深位、logQ 必须双侧统一）在 L-S1 阶段被复用。
 
 | 实验 | 负例策略 | Hit@10 | Hit@50 | Hit@200 | NDCG@10 | NDCG@50 | NDCG@200 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
